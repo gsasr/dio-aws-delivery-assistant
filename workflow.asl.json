@@ -1,0 +1,143 @@
+{
+  "Comment": "Assistente de delivery com dados fictícios e resposta opcional do Bedrock",
+  "QueryLanguage": "JSONata",
+  "StartAt": "Roteiar",
+  "TimeoutSeconds": 90,
+  "States": {
+    "Roteiar": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $type($states.input) != 'object' %}",
+          "Next": "EntradaInvalida"
+        },
+        {
+          "Condition": "{% $states.input.acao = 'cardapio' %}",
+          "Next": "MostrarCardapio"
+        },
+        {
+          "Condition": "{% $states.input.acao = 'status_pedido' and ($type($states.input.pedido_id) = 'string' ? $contains($states.input.pedido_id, /^PED-[0-9]{3}$/) : false) %}",
+          "Next": "ConsultarPedido"
+        }
+      ],
+      "Default": "EntradaInvalida"
+    },
+    "MostrarCardapio": {
+      "Type": "Pass",
+      "Output": {
+        "status": "ok",
+        "origem": "catalogo_demo",
+        "moeda": "BRL",
+        "itens": [
+          {"nome": "Sanduíche da casa", "preco_centavos": 2690},
+          {"nome": "Bowl de legumes", "preco_centavos": 3290},
+          {"nome": "Suco de laranja", "preco_centavos": 950}
+        ]
+      },
+      "End": true
+    },
+    "ConsultarPedido": {
+      "Type": "Pass",
+      "Output": "{% ($pedidos := {'PED-101': {'situacao': 'em preparo'}, 'PED-102': {'situacao': 'saiu para entrega'}, 'PED-103': {'situacao': 'entregue'}}; $pedido := $lookup($pedidos, $states.input.pedido_id); $exists($pedido) ? {'pedido': $merge([{'id': $states.input.pedido_id}, $pedido])} : {}) %}",
+      "Next": "VerificarPedido"
+    },
+    "VerificarPedido": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $exists($states.input.pedido) %}",
+          "Next": "RedigirComBedrock"
+        }
+      ],
+      "Default": "PedidoNaoEncontrado"
+    },
+    "RedigirComBedrock": {
+      "Type": "Task",
+      "Resource": "arn:aws:states:::bedrock:invokeModel",
+      "TimeoutSeconds": 20,
+      "Arguments": {
+        "ModelId": "amazon.nova-micro-v1:0",
+        "ContentType": "application/json",
+        "Accept": "application/json",
+        "Body": {
+          "schemaVersion": "messages-v1",
+          "system": [
+            {"text": "Você atende uma lanchonete fictícia. Responda em uma frase curta, em português do Brasil. Use somente o código e a situação informados. Não acrescente prazos, localização, preços ou promessas."}
+          ],
+          "messages": [
+            {
+              "role": "user",
+              "content": [
+                {"text": "{% 'Informe a situação deste pedido: ' & $string($states.input.pedido) %}"}
+              ]
+            }
+          ],
+          "inferenceConfig": {"maxTokens": 80, "temperature": 0.2}
+        }
+      },
+      "Output": "{% ($body := $states.result.Body; $texto := $body.output.message.content[0].text; $valido := $body.stopReason = 'end_turn' and ($type($texto) = 'string' ? $length($trim($texto)) > 0 : false); $valido ? {'pedido': $states.input.pedido, 'mensagem': $trim($texto)} : {'pedido': $states.input.pedido}) %}",
+      "Retry": [
+        {
+          "ErrorEquals": ["Bedrock.ThrottlingException", "Bedrock.ServiceUnavailableException"],
+          "IntervalSeconds": 1,
+          "BackoffRate": 2,
+          "MaxAttempts": 2
+        }
+      ],
+      "Catch": [
+        {
+          "ErrorEquals": ["States.ALL"],
+          "Output": "{% $states.input %}",
+          "Next": "ResponderSemModelo"
+        }
+      ],
+      "Next": "VerificarResposta"
+    },
+    "VerificarResposta": {
+      "Type": "Choice",
+      "Choices": [
+        {
+          "Condition": "{% $exists($states.input.mensagem) %}",
+          "Next": "ResponderComModelo"
+        }
+      ],
+      "Default": "ResponderSemModelo"
+    },
+    "ResponderComModelo": {
+      "Type": "Pass",
+      "Output": {
+        "status": "ok",
+        "origem": "bedrock",
+        "pedido": "{% $states.input.pedido %}",
+        "mensagem": "{% $states.input.mensagem %}"
+      },
+      "End": true
+    },
+    "ResponderSemModelo": {
+      "Type": "Pass",
+      "Output": {
+        "status": "ok",
+        "origem": "resposta_padrao",
+        "pedido": "{% $states.input.pedido %}",
+        "mensagem": "{% 'Pedido ' & $states.input.pedido.id & ': ' & $states.input.pedido.situacao & '.' %}"
+      },
+      "End": true
+    },
+    "PedidoNaoEncontrado": {
+      "Type": "Pass",
+      "Output": {
+        "status": "pedido_nao_encontrado",
+        "mensagem": "Esse código não está na base de demonstração."
+      },
+      "End": true
+    },
+    "EntradaInvalida": {
+      "Type": "Pass",
+      "Output": {
+        "status": "entrada_invalida",
+        "mensagem": "Use a ação cardapio ou status_pedido. Para consultar um pedido, informe pedido_id no formato PED-123."
+      },
+      "End": true
+    }
+  }
+}
